@@ -1,0 +1,25 @@
+{
+  "name": "photocraft",
+  "uuid": "502424ab-4af4-4bdc-9bab-408e27338279",
+  "version": "0.24.6",
+  "description": "PhotoCraft: An open-source photo editor written from scratch in pure Rust",
+  "keywords": [
+    "design_soft",
+    "photocraft"
+  ],
+  "author": "funxdata",
+  "type": "design_soft",
+  "license": "MIT OR Apache-2.0",
+  "exports": {},
+  "platform-exports": {
+    "windows": {
+      "./target/release/photocraft.exe": "photocraft.exe"
+    },
+    "linux": {
+      "./target/release/photocraft": "photocraft.bin"
+    },
+    "macos": {
+      "./target/release/photocraft": "photocraft.app"
+    }
+  }
+}
