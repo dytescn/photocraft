@@ -9,17 +9,20 @@
   "license": "MIT OR Apache-2.0",
   "name": "photocraft",
   "platform-exports": {
-    "linux": {
+    "windows_x64": {
+      "./target/release/photocraft.exe": "photocraft.exe"
+    },
+    "linux_x64": {
       "./target/release/photocraft": "photocraft.bin"
     },
-    "macos": {
+    "linux_arm64": {
+      "./target/release/photocraft": "photocraft.arm"
+    },
+    "macos_x64": {
       "./target/release/photocraft": "photocraft.app"
     },
-    "windows": {
-      "./target/release/photocraft.exe": {
-        "file": "photocraft.exe",
-        "sha256": "46c5b691fc098190f8f4f6e194339129813838d7630a14b1f95b03437eeddd7b"
-      }
+    "macos_arm64": {
+      "./target/release/photocraft": "photocraft.app"
     }
   },
   "type": "design_soft",
