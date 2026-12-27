@@ -315,9 +315,23 @@ fn target(s: &Session, p: &Value) -> Result<LayerId> {
     crate::commands::layer_param(s, p)
 }
 
+/// Whether the selection is more than one layer for Puppet Warp, Perspective Warp and
+/// Content-Aware Scale: several plain layers, a group plus a layer (not the Background), or a layer
+/// with a linked partner. A group alone, or with the Background, is not measured and stays allowed.
+pub fn several_layers_selected(doc: &Document, selected: &[LayerId]) -> bool {
+    let layers: Vec<&Layer> = selected.iter().filter_map(|id| doc.layer(*id)).collect();
+    if layers.len() > 1 && layers.iter().all(|l| !l.is_group()) {
+        return true;
+    }
+    if layers.len() > 1 && layers.iter().any(|l| l.is_group()) && layers.iter().any(|l| !l.is_group() && !doc.is_background(l.id)) {
+        return true;
+    }
+    layers.iter().any(|l| !l.is_group() && l.link_group.is_some_and(|g| doc.walk().iter().any(|(_, _, o)| o.id != l.id && o.link_group == Some(g))))
+}
+
 pub(crate) fn one_layer_distort(s: &Session) -> std::result::Result<(), String> {
     let d = s.active().ok_or("no document open")?;
-    if d.selected_layers().len() > 1 && d.selected_layers().iter().all(|id| d.doc.layer(*id).is_some_and(|layer| !layer.is_group())) {
+    if several_layers_selected(&d.doc, d.selected_layers()) {
         return Err("select a single layer: this command works on one layer at a time".into());
     }
     Ok(())
@@ -348,6 +362,14 @@ pub(crate) fn named_layer_enabled(id: &str, s: &Session, p: &Value) -> Option<st
 fn pixel_layer(s: &Session) -> std::result::Result<(), String> {
     one_layer_distort(s)?;
     pixel_layer_kind(s)
+}
+
+/// Puppet Warp without a named layer: also not on a pixel layer with Lock all (#29665). A lock its
+/// group holds was not measured.
+fn puppet_layer(s: &Session) -> std::result::Result<(), String> {
+    pixel_layer(s)?;
+    let locked = s.active().and_then(|d| d.doc.layer(d.active_layer?)).filter(|l| l.locks.all && matches!(l.content, LayerContent::Raster(_)));
+    locked.map_or(Ok(()), |l| Err(format!("the layer \"{}\" is locked", l.name)))
 }
 
 fn pixel_layer_kind(s: &Session) -> std::result::Result<(), String> {
@@ -720,7 +742,7 @@ pub fn specs() -> Vec<CommandSpec> {
             menu: &["Edit"],
             shortcut: None,
             params: P,
-            enabled: pixel_layer,
+            enabled: puppet_layer,
             journal: true,
             run: |s, p| puppet(s, p, PUPPET),
         },
@@ -763,3 +785,7 @@ mod tests;
 #[cfg(test)]
 #[path = "distort_several_layers_refused_tests.rs"]
 mod distort_several_layers_refused_tests;
+
+#[cfg(test)]
+#[path = "distort_group_or_linked_refused_tests.rs"]
+mod distort_group_or_linked_refused_tests;

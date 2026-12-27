@@ -101,6 +101,9 @@ pub struct FadeSource {
     /// History id of the state before the command, which Fade blends back towards. Steps that only
     /// showed or hid other layers can sit between that state and the current one.
     pub before: Option<u64>,
+    /// The document before the command, kept when no past row was left to name it (`before` is
+    /// `None`, History States = 1): the step's own record still holds it right after the command.
+    pub before_doc: Option<std::sync::Arc<Document>>,
     pub target: FadeTarget,
     pub label: String,
     /// History id of the faded step's own state: Fade is available again when an Undo of its Fade
@@ -163,6 +166,8 @@ pub struct FindSelection {
 #[derive(Clone, Debug, Default)]
 pub struct EditState {
     pub fade: Option<FadeSource>,
+    /// Last Preserve Luminosity edit on a Photo Filter layer, for new layers in this session.
+    pub photo_filter_preserve_luminosity: Option<bool>,
     /// Custom shape library (the vector tools read it).
     pub custom_shapes: Vec<CustomShape>,
     /// Find and Replace Text position and the query it belongs to.
@@ -172,6 +177,12 @@ pub struct EditState {
     pub find_start: Option<LayerId>,
     /// Multi-selection a Find Next narrowed to its match layer, put back when the search ends.
     pub find_selection: Option<FindSelection>,
+    /// Color Balance Preserve Luminosity last changed in layer Properties or a confirmed image adjustment.
+    pub color_balance_preserve_luminosity: Option<bool>,
+    /// The matrices `edit.transform` scales given in percent resolved to, for Transform Again
+    /// (#28319): the journal keeps only the percentages, which name no fixed centre. Each with how
+    /// many `edit.transform` entries the journal held before its own.
+    pub(crate) percent_scales: Vec<(usize, [f64; 6])>,
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -429,6 +440,11 @@ fn procedural(name: &str, w: u32, h: u32, f: impl Fn(u32, u32) -> [f32; 3]) -> P
 
 /// Built-in patterns: generated procedurally here (our own, CC0), so the library is never empty.
 pub fn builtin() -> Vec<Pattern> {
+    static BUILTIN: std::sync::OnceLock<Vec<Pattern>> = std::sync::OnceLock::new();
+    BUILTIN.get_or_init(build_builtin).clone()
+}
+
+fn build_builtin() -> Vec<Pattern> {
     let g = |v: f32| [v, v, v];
     vec![
         procedural("Checkerboard", 16, 16, |x, y| g(if (x / 8 + y / 8) % 2 == 0 { 0.8 } else { 1.0 })),

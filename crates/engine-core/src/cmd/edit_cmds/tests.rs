@@ -4,6 +4,10 @@ use super::*;
 #[path = "../legacy_undo_state_change_tests.rs"]
 mod legacy_undo_state_change_tests;
 
+// Toggle Last State greyed after Undo and Redo (#29663).
+#[path = "../toggle_last_state_enabled_tests.rs"]
+mod toggle_last_state_enabled_tests;
+
 fn session() -> Session {
     let mut s = crate::session();
     s.execute("file.new", json!({"width": 100, "height": 100})).unwrap();
@@ -163,11 +167,11 @@ fn paste_centers_clipboard_bounds_near_coordinate_limits() {
             source: None,
             board: None,
         };
-        let (dx, dy) = paste_offset(&clip, DocId(1), Rect::new(0, 0, 20, 20), &json!({}), false);
+        let (dx, dy) = paste_offset(&clip, DocId(1), Rect::new(0, 0, 20, 20), &json!({}), false, None, false);
         assert_eq!(i64::from(origin) + i64::from(dx), 9);
         assert_eq!(i64::from(origin) + i64::from(dy), 9);
         let clip = Clip { bounds: Rect::new(0, 0, 2, 2), ..clip };
-        let (dx, dy) = paste_offset(&clip, DocId(1), Rect::from_xywh(origin, origin, 20, 20), &json!({}), false);
+        let (dx, dy) = paste_offset(&clip, DocId(1), Rect::from_xywh(origin, origin, 20, 20), &json!({}), false, None, false);
         assert_eq!(dx, origin + 9);
         assert_eq!(dy, origin + 9);
     }
@@ -400,15 +404,15 @@ fn paste_larger_than_the_canvas_starts_at_its_top_left() {
     }
 }
 
-/// Paste Into centres on the selection even where that runs off the canvas.
+/// Paste Into centres on the selection, then moves the pixels back onto the canvas (#29682).
 #[test]
-fn paste_into_is_not_clamped_to_the_canvas() {
+fn paste_into_is_clamped_to_the_canvas() {
     let mut s = session();
     s.execute("select.rect", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
     s.execute("edit.copy", json!({})).unwrap();
     s.execute("select.rect", json!({"x": 90, "y": 90, "width": 10, "height": 10})).unwrap();
     s.execute("edit.pasteSpecial.pasteInto", json!({})).unwrap();
-    assert_eq!(active_bounds(&s), Rect::new(75, 85, 115, 105));
+    assert_eq!(active_bounds(&s), Rect::new(60, 80, 100, 100));
 }
 
 /// The clamp never overflows or panics: NaN, infinite and `i32`-limit shifts saturate (Rule 9).
@@ -428,7 +432,7 @@ fn paste_offset_clamp_survives_extreme_coordinates() {
         source: None,
         board: None,
     };
-    let (dx, dy) = paste_offset(&clip, DocId(1), Rect::new(i32::MIN, i32::MIN, i32::MIN + 4, i32::MIN + 4), &json!({}), false);
+    let (dx, dy) = paste_offset(&clip, DocId(1), Rect::new(i32::MIN, i32::MIN, i32::MIN + 4, i32::MIN + 4), &json!({}), false, None, false);
     assert_eq!((dx, dy), (i32::MIN, i32::MIN), "an unrepresentable shift saturates instead of wrapping");
 }
 
@@ -2090,4 +2094,53 @@ fn paste_into_a_position_locked_artboards_own_mask_keeps_the_place_on_the_board(
     let r = s.execute("edit.paste", json!({"target": "mask"})).unwrap();
     assert_eq!(r["offset"], json!([190, 10]), "moved by B's origin minus A's");
     assert!((mask_at(&s, b, 205, 25) - lum).abs() < 2.0 / 255.0, "the same spot on B");
+}
+
+/// #26256 (point 2): Copy with a group inside an artboard active, and nothing selected in the
+/// pixels, copies the pixels the canvas shows. The group's gradient stroke keeps its own frame
+/// there (it is in an artboard), so the scratch document Copy flattens must know the group came
+/// out of one. Over the canvas frame, the stroke's top edge would be dark instead.
+#[test]
+fn copying_a_group_in_an_artboard_copies_the_stroke_colours_the_canvas_shows() {
+    use photocraft_doc::{Artboard, BlendMode, Effect, FxCommon, FxPaint, Gradient, Layer, LayerContent, StrokeFx, StrokePosition};
+    let mut s = crate::session();
+    s.execute("file.new", json!({"width": 40, "height": 200})).unwrap();
+    let mut group_id = photocraft_doc::LayerId(0);
+    s.edit("setup", |doc, _| {
+        let mut rect = Layer::raster("rect", doc.pixel_format());
+        rect.surface_mut().unwrap().fill_rect(Rect::new(5, 170, 35, 190), &[1.0, 1.0, 1.0, 1.0]);
+        let gradient = Gradient {
+            stops: vec![(0.0, photocraft_color::Color::BLACK), (1.0, photocraft_color::Color::rgb(151.0 / 255.0, 36.0 / 255.0, 34.0 / 255.0))],
+            angle: 90.0,
+            align: true,
+            ..Gradient::default()
+        };
+        let mut group = Layer::group("group", vec![rect]);
+        group.effects.items = vec![Effect::Stroke(StrokeFx {
+            common: FxCommon::new(BlendMode::Normal, 1.0),
+            size: 5.0,
+            position: StrokePosition::Inside,
+            paint: FxPaint::Gradient(gradient),
+            overprint: false,
+            fill: Default::default(),
+        })];
+        group_id = group.id;
+        let mut board = Layer::group("board", vec![group]);
+        if let LayerContent::Group(g) = &mut board.content {
+            g.artboard = Some(Artboard::new(Rect::new(0, 0, 40, 200)));
+        }
+        doc.layers.clear();
+        doc.layers.push(board);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("layer.select", json!({"layers": [group_id.0]})).unwrap();
+    let shown = photocraft_compose::render(&s.active().unwrap().doc, Rect::from_xywh(20, 170, 1, 1)).px[0];
+    assert!(shown[0] > 0.4, "the artboard keeps the stroke's own frame: {shown:?}");
+    s.execute("edit.copy", json!({})).unwrap();
+    let clip = s.clipboard.as_ref().expect("copied");
+    let copied = clip.surface.rgba(20, 170);
+    for c in 0..3 {
+        assert!((copied[c] - shown[c]).abs() <= 2.0 / 255.0, "channel {c}: copied {copied:?} vs shown {shown:?} (bounds {:?})", clip.bounds);
+    }
 }

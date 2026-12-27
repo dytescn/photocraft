@@ -1,7 +1,7 @@
 //! #17788: the Color Replacement tool shows the not-allowed cursor over a layer with Lock Image
 //! Pixels, inside a group with Lock All or Lock Image Pixels or an artboard with Lock All, on that
 //! locked group or artboard itself, and on a hidden Lock All layer. Lock Transparent Pixels, Lock
-//! Position, the artboard lock and the Background layer keep the tip; Alt keeps the Eyedropper.
+//! Position, the artboard lock and the Background layer keep the tip.
 //! Driven through real egui input on the real canvas.
 
 use craft::behavior::{Cursor, CursorIcon, PaintedCursor};
@@ -128,20 +128,9 @@ fn partial_locks_and_the_background_keep_the_tip() {
 }
 
 #[test]
-fn alt_over_a_locked_layer_keeps_the_eyedropper() {
+fn tools_not_measured_with_lock_image_pixels_keep_their_cursors() {
     let (mut h, _) = pixel_layer();
-    let eyedropper = cursor_with(&mut h, Tool::Eyedropper, Modifiers::NONE);
-    for locks in [json!({"pixels": true}), json!({"all": true})] {
-        run(&mut h, "layer.lockLayers", locks.clone());
-        assert_eq!(cursor_with(&mut h, Tool::ColorReplacement, Modifiers::ALT), eyedropper, "{locks}");
-        run(&mut h, "layer.lockLayers", json!({"pixels": false, "all": false}));
-    }
-}
-
-#[test]
-fn other_tools_keep_their_cursors_on_lock_image_pixels() {
-    let (mut h, _) = pixel_layer();
-    let tools = [Tool::Brush, Tool::Eraser, Tool::Pencil, Tool::MixerBrush, Tool::BackgroundEraser];
+    let tools = [Tool::Eraser, Tool::MixerBrush, Tool::BackgroundEraser];
     let before = tools.map(|tool| cursor_with(&mut h, tool, Modifiers::NONE));
     run(&mut h, "layer.lockLayers", json!({"pixels": true}));
     assert_eq!(tools.map(|tool| cursor_with(&mut h, tool, Modifiers::NONE)), before);

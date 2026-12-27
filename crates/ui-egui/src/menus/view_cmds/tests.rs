@@ -111,21 +111,27 @@ fn fire(app: &mut PhotocraftApp, ctx: &egui::Context, command: craft::ui::canvas
 /// command once a frame has shown the shell, and applies it in that pass.
 fn screen_mode(app: &mut PhotocraftApp, ctx: &egui::Context, id: &str) {
     frame(app, ctx);
-    menu(app, ctx, id, json!({})).unwrap();
+    let reply = menu(app, ctx, id, json!({})).unwrap();
+    if let Some(dialog) = reply.get("dialog") {
+        assert_eq!(id, "view.screenMode.fullScreen");
+        let dialog = opened(app, &json!({"dialog": dialog}));
+        crate::dialogs::confirm(app, ctx, dialog).unwrap();
+    }
     frame(app, ctx);
 }
 
-/// The form must list every source first and default to Current only when a document exists.
+/// The interactive form defaults to Folder; old automation sources remain accepted explicitly.
 #[test]
-fn image_processor_source_choices_include_current_and_all_open_documents() {
+fn image_processor_source_defaults_to_folder_and_preserves_legacy_current() {
     for n in [0, 2] {
         let (mut app, ctx) = app_with(n);
         let id = open_form(&mut app, &ctx, "file.scripts.imageProcessor");
-        assert_eq!(fields(&app, id)["source"], json!(if n == 0 { "folder" } else { "current" }));
-        assert_eq!(choice_ids(&mut app, "file.scripts.imageProcessor", "source"), ["current", "open", "folder"]);
-        assert_eq!(label_of(&mut app, "file.scripts.imageProcessor", "source"), "Source");
-        let (params, _) = params_for(&mut app, "file.scripts.imageProcessor").unwrap();
-        assert_eq!(params.first().map(|p| p.key.as_str()), Some("source"));
+        assert_eq!(fields(&app, id)["source"], json!("folder"));
+        assert_eq!(fields(&app, id)["input"], json!(""));
+        set(&mut app, &ctx, id, "source", json!("current"));
+        assert_eq!(fields(&app, id)["source"], json!("current"));
+        assert!(app.framework.dialogs.set_json_field(&ctx, id, "source", json!("unsupported")).is_err());
+        assert_eq!(fields(&app, id)["source"], json!("current"));
     }
 }
 
@@ -151,6 +157,23 @@ fn place_embedded_enablement_does_not_require_native_doc() {
                     "Place Linked must retain the engine's native_doc guard"
                 );
             }
+        }
+    }
+}
+
+/// #30968: with a picker at hand the menu greys both place entries by colour mode.
+#[test]
+fn place_entries_are_greyed_in_indexed_and_bitmap_documents() {
+    for (steps, enabled) in
+        [(&["image.mode.grayscale"][..], true), (&["image.mode.indexedColor"][..], false), (&["image.mode.grayscale", "image.mode.bitmap"][..], false)]
+    {
+        let (mut app, _) = app_with(1);
+        app.services.files = Some(std::sync::Arc::new(craft::host::ScriptedFiles::new()));
+        for step in steps {
+            app.session.execute(step, json!({})).unwrap();
+        }
+        for id in ["file.placeEmbedded", "file.placeLinked"] {
+            assert_eq!(super::super::is_enabled(&app, id), enabled, "{id} after {steps:?}");
         }
     }
 }
@@ -974,6 +997,43 @@ fn batch_pdf_save_option_is_forwarded_for_same_folder_format_only() {
     assert!(!opened_params.contains_key("overrideSaveAs"), "Opened Files does not redirect recorded Save As");
 }
 
+/// Folder Batch takes over the destination of a recorded PDF/X save, not its print choices.
+#[test]
+fn batch_writes_the_actions_pdf_x() {
+    let (mut app, _) = app_with(0);
+    let dir = tempfile::tempdir().unwrap();
+    let (input, output) = (dir.path().join("in"), dir.path().join("out"));
+    std::fs::create_dir(&input).unwrap();
+    app.session.execute("file.new", json!({"width": 72, "height": 72})).unwrap();
+    app.session.execute("channel.newSpot", json!({"name": "Varnish"})).unwrap();
+    app.session.execute("file.saveACopy", json!({"path": input.join("source.psd").to_string_lossy()})).unwrap();
+    let recorded = json!({"path": "r.pdf", "pdfStandard": "x4-2008", "pdfOutputProfile": "working-cmyk", "pdfBleedMm": 3.0, "pdfConvert": false});
+    app.session.actions_mut().list.push(Action::new("Print", vec![ActionStep::new("file.saveAs", recorded)])).unwrap();
+    let mut params = serde_json::Map::new();
+    params.insert("action".into(), json!("Print"));
+    params.insert("input".into(), json!(input.to_string_lossy()));
+    params.insert("output".into(), json!(output.to_string_lossy()));
+    let fields = craft::ui::patterns::form_dialogs::DialogFields::from_pairs([
+        ("source", FieldValue::from("folder")),
+        ("__batchFormatExplicit", FieldValue::Bool(false)),
+    ]);
+    super::dialogs::batch_playback_params(&app, &fields, &mut params);
+    let result = app.session.execute("file.automate.batch", Value::Object(params)).unwrap();
+    assert_eq!(result["errors"], json!([]), "{result}");
+    let pdf = std::fs::read(output.join("source.pdf")).unwrap();
+    let has = |text: &str| pdf.windows(text.len()).any(|window| window == text.as_bytes());
+    assert!(has("GTS_PDFX") && has("/ICCBased"), "PDF/X-4 with the colour kept");
+    assert!(has("/TrimBox [8.50"), "the 3 mm bleed is outside the trim");
+    // The spot ink has no plate there, and the window says so.
+    crate::dialogs::batch_result(&mut app, &result);
+    assert!(app.ui.notices.iter().any(|notice| notice.lines.iter().any(|line| line.contains("Varnish"))));
+    // Stopped after that file, the run reads as canceled, not as failed.
+    let mut stopped = result;
+    stopped["cancelled"] = json!(true);
+    crate::dialogs::batch_result(&mut app, &stopped);
+    assert!(app.ui.status.contains("Canceled") && !app.ui.status_error, "{}", app.ui.status);
+}
+
 /// A fresh form leaves the documented `same` default when an action has multiple save points.
 #[test]
 fn batch_form_does_not_infer_pdf_from_multiple_recorded_saves() {
@@ -1306,7 +1366,7 @@ fn batch_dialogs_include_all_subfolders() {
         // Batch keeps its check box inside the Source options row (#13668), so only Image Processor has a row of its own.
         if command == "file.scripts.imageProcessor" {
             assert_eq!(shown["includeSubfolders"], json!(false), "{command}");
-            assert_eq!(label_of(&mut app, command, "includeSubfolders"), "Include All Subfolders", "{command}");
+            assert_eq!(label_of(&mut app, command, "includeSubfolders"), "Include All sub-folders", "{command}");
         }
         if command == "file.automate.batch" {
             assert_eq!(shown["source"], json!("folder"));
@@ -1316,7 +1376,7 @@ fn batch_dialogs_include_all_subfolders() {
             assert_eq!(sent["includeNonImages"], false);
             assert!(sent.get("errorLog").is_none());
         }
-        // The folder rows show only for the Folder source.
+        // Select the folder source before supplying folder inputs.
         set(&mut app, &ctx, d, "source", json!("folder"));
         set(&mut app, &ctx, d, "input", json!(input));
         set(&mut app, &ctx, d, "output", json!(dir.join(out).to_string_lossy()));
@@ -1474,8 +1534,11 @@ fn new_floating_windows_follow_their_document_proportions() {
     menu(&mut app, &ctx, "window.arrange.floatInWindow", json!({"document": portrait_doc.0})).unwrap();
     assert_eq!(app.ui.document_windows.floating[0].0.documents, [square_id]);
     assert_eq!(app.ui.document_windows.floating[0].0.id, square_window);
-    // The portrait's front view floats, so New Window opens its second view in a floating window of its own (#16893).
+    // New Window adds the portrait's second view to its window as a tab (#28420); floated with the preference off's
+    // size, it gets a window of its own.
     menu(&mut app, &ctx, "window.arrange.newWindowForDocument", json!({})).unwrap();
+    let second = crate::canvas::document_windows::front_key(&app, 1).unwrap();
+    menu(&mut app, &ctx, "window.arrange.floatInWindow", json!({"document": portrait_doc.0, "view": second.view, "opening": true})).unwrap();
     let (_, portrait) = app.ui.document_windows.floating.last().unwrap();
     assert!((portrait.width() * 2.0 - portrait.height()).abs() < 1.0, "the portrait image opened in {portrait:?}");
     assert!(area.contains_rect(*portrait));
@@ -1558,10 +1621,10 @@ fn esc_leaves_full_screen_with_the_crop_tool_showing_its_default_frame() {
     crate::canvas::testing::frame(&mut app);
     let default_frame = |app: &PhotocraftApp| crate::crop_ui::frame(app).is_some() && crate::crop_ui::is_default_frame(app);
     assert!(default_frame(&app));
-    for mode in ["fullScreen", "fullScreenWithMenuBar"] {
+    for (mode, after) in [("fullScreen", "standard"), ("fullScreenWithMenuBar", "fullScreenWithMenuBar")] {
         screen_mode(&mut app, &ctx, &format!("view.screenMode.{mode}"));
         press_esc(&mut app, &ctx);
-        assert_mode(&app, "standard");
+        assert_mode(&app, after);
         assert!(default_frame(&app), "{mode}: the default frame stays");
     }
     // With Straighten armed, Esc drops it first and the mode stays.
@@ -1577,14 +1640,12 @@ fn esc_leaves_full_screen_with_the_crop_tool_showing_its_default_frame() {
 }
 
 #[test]
-fn esc_leaves_full_screen_modes_unless_something_else_owns_it() {
+fn esc_leaves_full_screen_mode_unless_something_else_owns_it() {
     let (mut app, ctx) = app_with(1);
-    // Both full screen modes return to Standard, and the menu check follows (#4116).
-    for mode in ["fullScreen", "fullScreenWithMenuBar"] {
-        screen_mode(&mut app, &ctx, &format!("view.screenMode.{mode}"));
-        press_esc(&mut app, &ctx);
-        assert_mode(&app, "standard");
-    }
+    // Full Screen Mode returns to Standard, and the menu check follows (#4116).
+    screen_mode(&mut app, &ctx, "view.screenMode.fullScreen");
+    press_esc(&mut app, &ctx);
+    assert_mode(&app, "standard");
     // In Standard, Esc leaves the mode alone.
     press_esc(&mut app, &ctx);
     assert_mode(&app, "standard");
@@ -1611,10 +1672,24 @@ fn esc_leaves_full_screen_modes_unless_something_else_owns_it() {
     assert!(app.session.active().unwrap().doc.selection.is_some());
 }
 
-/// A selection command that makes a new selection shows Extras again; anything else leaves them as the user set
-/// them, and a new selection keeps the individual Show choices.
+/// Full Screen Mode With Menu Bar keeps the mode on Esc (#31531); the key does there what it does in Standard.
 #[test]
-fn selection_outcomes_restore_hidden_extras() {
+fn esc_in_full_screen_with_menu_bar_deselects_and_keeps_the_mode() {
+    let (mut app, ctx) = app_with(1);
+    app.ui.tool = crate::Tool::RectMarquee;
+    app.run("select.all", json!({})).unwrap();
+    screen_mode(&mut app, &ctx, "view.screenMode.fullScreenWithMenuBar");
+    press_esc(&mut app, &ctx);
+    assert_mode(&app, "fullScreenWithMenuBar");
+    assert!(app.session.active().unwrap().doc.selection.is_none(), "the first Esc deselects");
+    press_esc(&mut app, &ctx);
+    assert_mode(&app, "fullScreenWithMenuBar");
+}
+
+/// With Extras off, a selection command that makes a new selection shows its outline and leaves Extras off (#5597,
+/// #21684); anything else shows nothing, and a new selection keeps the individual Show choices.
+#[test]
+fn selection_outcomes_with_extras_hidden() {
     type Setup = fn(&mut PhotocraftApp);
     let fill: Setup = |app| {
         app.run("edit.fill", json!({"color": "#cc4422"})).unwrap();
@@ -1641,29 +1716,29 @@ fn selection_outcomes_restore_hidden_extras() {
         app.ui.view.show.pixel_grid = false;
     };
     let tri = json!([[10, 10], [30, 10], [20, 30]]);
-    // (name, prepare, command, params, Extras shown after, selection edges shown after)
-    let cases: Vec<(&str, Setup, &str, Value, bool, bool)> = vec![
-        ("rect", fill, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20}), true, true),
-        ("ellipse", fill, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20, "ellipse": true}), true, true),
-        ("lasso", fill, "select.lasso", json!({"points": tri}), true, true),
-        ("wand", fill, "select.magicWand", json!({"x": 10, "y": 10}), true, true),
-        ("load", fill, "select.loadSelection", json!({"channel": "transparency"}), true, true),
-        ("luminosity", fill, "select.loadLuminosity", json!({}), true, true),
-        ("failed", selected, "select.rect", json!({"x": "invalid"}), false, false),
-        ("fill under selection", selected, "edit.fill", json!({"color": "#cc4422"}), false, false),
-        ("deselect", selected, "select.deselect", json!({}), false, false),
-        ("object finds nothing", white_selected, "select.object", json!({"point": [3, 3]}), false, false),
-        ("object finds one", object_scene, "select.object", json!({"rect": [45, 25, 110, 110]}), true, true),
-        ("show choices kept", edges_off, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20}), true, false),
+    // (name, prepare, command, params, selection edges shown after)
+    let cases: Vec<(&str, Setup, &str, Value, bool)> = vec![
+        ("rect", fill, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20}), true),
+        ("ellipse", fill, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20, "ellipse": true}), true),
+        ("lasso", fill, "select.lasso", json!({"points": tri}), true),
+        ("wand", fill, "select.magicWand", json!({"x": 10, "y": 10}), true),
+        ("load", fill, "select.loadSelection", json!({"channel": "transparency"}), true),
+        ("luminosity", fill, "select.loadLuminosity", json!({}), true),
+        ("failed", selected, "select.rect", json!({"x": "invalid"}), false),
+        ("fill under selection", selected, "edit.fill", json!({"color": "#cc4422"}), false),
+        ("deselect", selected, "select.deselect", json!({}), false),
+        ("object finds nothing", white_selected, "select.object", json!({"point": [3, 3]}), false),
+        ("object finds one", object_scene, "select.object", json!({"rect": [45, 25, 110, 110]}), true),
+        ("show choices kept", edges_off, "select.rect", json!({"x": 10, "y": 10, "width": 20, "height": 20}), false),
     ];
-    for (name, prepare, command, params, extras, edges) in cases {
+    for (name, prepare, command, params, edges) in cases {
         let (mut app, ctx) = app_with(1);
         prepare(&mut app);
         menu(&mut app, &ctx, "view.extras", json!({})).unwrap();
         assert!(!app.ui.view.extras, "{name}: Extras hidden before the command");
         let _ = app.run(command, params);
-        assert_eq!(app.ui.view.extras, extras, "{name}");
-        assert_eq!(app.ui.view.shows(app.ui.view.show.selection_edges), edges, "{name}");
+        assert!(!app.ui.view.extras, "{name}: Extras stays off (#21684)");
+        assert_eq!(crate::canvas::document_display::selection_look(&app, app.session.active_index().unwrap(), None) != (None, false), edges, "{name}");
         if name == "show choices kept" {
             assert!(!app.ui.view.show.pixel_grid, "{name}: the pixel grid stays off");
         }
